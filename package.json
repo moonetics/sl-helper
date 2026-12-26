@@ -12,6 +12,7 @@
     "permissions:apply": "node scripts/apply-permissions.js",
     "roles:check": "node scripts/check-server-roles.js",
     "roles:recommend": "node scripts/recommend-role-permissions.js",
+    "ticket:setup-role": "node scripts/setup-ticket-ping-role.js",
     "backup:server": "node scripts/backup-server-now.js",
     "sorevi:setup": "node scripts/setup-sorevi-server.js",
     "publish:content": "node scripts/publish-channel-content.js",

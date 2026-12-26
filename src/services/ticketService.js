@@ -13,6 +13,11 @@ const {
   TextInputBuilder,
   TextInputStyle,
 } = require("discord.js");
+const { config } = require("../config");
+const ticketStore = require("./ticketStore");
+
+const DISCORD_MAX_CHANNELS_PER_CATEGORY = 50;
+const inFlightChannels = new Set();
 
 const TRANSCRIPTS_DIR = path.resolve(__dirname, "../../transcripts");
 if (!fs.existsSync(TRANSCRIPTS_DIR)) {
@@ -306,6 +311,7 @@ function buildAcceptTicketModal(defaultProjectName = "") {
 }
 
 async function findStaffRoles(guild) {
+  await guild.roles.fetch().catch(() => {});
   const staffRoleKeywords = [
     "founder",
     "lead project developer",
@@ -320,6 +326,80 @@ async function findStaffRoles(guild) {
   return guild.roles.cache.filter((role) =>
     staffRoleKeywords.some((keyword) => role.name.toLowerCase().includes(keyword))
   );
+}
+
+async function findTicketPingRole(guild) {
+  await guild.roles.fetch().catch(() => {});
+  if (config.ticketPingRoleId) {
+    const byId = guild.roles.cache.get(config.ticketPingRoleId);
+    if (byId) return byId;
+  }
+  return (
+    guild.roles.cache.find((r) => r.name.toLowerCase().includes("ticket ping")) || null
+  );
+}
+
+function memberHasRole(member, roleId) {
+  if (!member || !roleId) return false;
+  if (typeof member.roles?.cache?.has === "function") {
+    return member.roles.cache.has(roleId);
+  }
+  if (Array.isArray(member.roles)) {
+    return member.roles.includes(roleId);
+  }
+  return false;
+}
+
+function hasManageChannelsPermission(memberPermissions) {
+  return Boolean(
+    memberPermissions?.has?.(PermissionFlagsBits.Administrator) ||
+      memberPermissions?.has?.(PermissionFlagsBits.ManageChannels)
+  );
+}
+
+async function hasTicketPingRole(member, guild, explicitRoleId = config.ticketPingRoleId) {
+  if (!member) return false;
+  if (explicitRoleId) {
+    return memberHasRole(member, explicitRoleId);
+  }
+  if (!guild) return false;
+  const role = await findTicketPingRole(guild);
+  return memberHasRole(member, role?.id);
+}
+
+async function canAccessTicketControls(interaction, explicitRoleId = config.ticketPingRoleId) {
+  if (hasManageChannelsPermission(interaction?.memberPermissions || interaction?.member?.permissions)) {
+    return true;
+  }
+  return hasTicketPingRole(interaction?.member, interaction?.guild, explicitRoleId);
+}
+
+function isStaffMember(member, staffRoles) {
+  if (!member) return false;
+  if (
+    member.permissions?.has(PermissionFlagsBits.Administrator) ||
+    member.permissions?.has(PermissionFlagsBits.ManageChannels)
+  ) {
+    return true;
+  }
+  if (!staffRoles) return false;
+  return staffRoles.some((r) => member.roles?.cache?.has(r.id));
+}
+
+function extractTicketCreatorId(channel, guild) {
+  const stored = ticketStore.getTicket(channel.id);
+  if (stored?.creatorId) return stored.creatorId;
+
+  if (channel.topic) {
+    const match = channel.topic.match(/Pembuat:\s*.*?\((\d{16,20})\)/i);
+    if (match) return match[1];
+  }
+
+  const botId = guild?.client?.user?.id;
+  const userOverwrite = channel.permissionOverwrites?.cache?.find(
+    (po) => po.type === 1 && po.id !== botId
+  );
+  return userOverwrite ? userOverwrite.id : null;
 }
 
 async function getOrCreateActiveTicketsCategory(guild) {
@@ -367,6 +447,62 @@ async function getOrCreateActiveTicketsCategory(guild) {
     });
   }
 
+  if (targetCategory) {
+    const childCount = guild.channels.cache.filter((c) => c.parentId === targetCategory.id).size;
+    if (childCount < DISCORD_MAX_CHANNELS_PER_CATEGORY) {
+      return targetCategory;
+    }
+
+    const baseName = targetCategory.name;
+    for (let idx = 2; idx <= 15; idx++) {
+      const overflowName = `${baseName} ${idx}`;
+      let overflowCat = guild.channels.cache.find(
+        (c) => c.type === ChannelType.GuildCategory && c.name === overflowName
+      );
+      if (overflowCat) {
+        const overflowCount = guild.channels.cache.filter((c) => c.parentId === overflowCat.id).size;
+        if (overflowCount < DISCORD_MAX_CHANNELS_PER_CATEGORY) {
+          return overflowCat;
+        }
+        continue;
+      }
+
+      const staffRoles = await findStaffRoles(guild);
+      const botMember = guild.members.me || (await guild.members.fetchMe());
+      overflowCat = await guild.channels.create({
+        name: overflowName,
+        type: ChannelType.GuildCategory,
+        permissionOverwrites: [
+          {
+            id: guild.roles.everyone?.id || guild.id,
+            deny: [PermissionFlagsBits.ViewChannel],
+          },
+          {
+            id: botMember.id,
+            allow: [
+              PermissionFlagsBits.ViewChannel,
+              PermissionFlagsBits.SendMessages,
+              PermissionFlagsBits.ManageChannels,
+              PermissionFlagsBits.ManageMessages,
+              PermissionFlagsBits.MentionEveryone,
+            ],
+          },
+          ...staffRoles.map((r) => ({
+            id: r.id,
+            allow: [
+              PermissionFlagsBits.ViewChannel,
+              PermissionFlagsBits.SendMessages,
+              PermissionFlagsBits.ReadMessageHistory,
+              PermissionFlagsBits.ManageMessages,
+            ],
+          })),
+        ],
+        reason: "Auto-create Closed Tickets overflow category (50 channel limit)",
+      });
+      return overflowCat;
+    }
+  }
+
   return targetCategory;
 }
 
@@ -411,6 +547,62 @@ async function getOrCreateClosedTicketsCategory(guild) {
       permissionOverwrites: catOverwrites,
       reason: "Auto-create Closed Tickets category",
     });
+  }
+
+  if (targetCategory) {
+    const childCount = guild.channels.cache.filter((c) => c.parentId === targetCategory.id).size;
+    if (childCount < DISCORD_MAX_CHANNELS_PER_CATEGORY) {
+      return targetCategory;
+    }
+
+    const baseName = targetCategory.name;
+    for (let idx = 2; idx <= 15; idx++) {
+      const overflowName = `${baseName} ${idx}`;
+      let overflowCat = guild.channels.cache.find(
+        (c) => c.type === ChannelType.GuildCategory && c.name === overflowName
+      );
+      if (overflowCat) {
+        const overflowCount = guild.channels.cache.filter((c) => c.parentId === overflowCat.id).size;
+        if (overflowCount < DISCORD_MAX_CHANNELS_PER_CATEGORY) {
+          return overflowCat;
+        }
+        continue;
+      }
+
+      const staffRoles = await findStaffRoles(guild);
+      const botMember = guild.members.me || (await guild.members.fetchMe());
+      overflowCat = await guild.channels.create({
+        name: overflowName,
+        type: ChannelType.GuildCategory,
+        permissionOverwrites: [
+          {
+            id: guild.roles.everyone?.id || guild.id,
+            deny: [PermissionFlagsBits.ViewChannel],
+          },
+          {
+            id: botMember.id,
+            allow: [
+              PermissionFlagsBits.ViewChannel,
+              PermissionFlagsBits.SendMessages,
+              PermissionFlagsBits.ManageChannels,
+              PermissionFlagsBits.ManageMessages,
+              PermissionFlagsBits.MentionEveryone,
+            ],
+          },
+          ...staffRoles.map((r) => ({
+            id: r.id,
+            allow: [
+              PermissionFlagsBits.ViewChannel,
+              PermissionFlagsBits.SendMessages,
+              PermissionFlagsBits.ReadMessageHistory,
+              PermissionFlagsBits.ManageMessages,
+            ],
+          })),
+        ],
+        reason: "Auto-create Closed Tickets overflow category (50 channel limit)",
+      });
+      return overflowCat;
+    }
   }
 
   return targetCategory;
@@ -477,6 +669,7 @@ async function createTicketChannel(guild, user, typeKey, formData = {}) {
   const channelName = `🎫・sl-${ticketCode}`;
 
   const staffRoles = await findStaffRoles(guild);
+  const ticketPingRole = await findTicketPingRole(guild);
   const botMember = guild.members.me || (await guild.members.fetchMe());
   const activeCategory = await getOrCreateActiveTicketsCategory(guild);
 
@@ -505,6 +698,7 @@ async function createTicketChannel(guild, user, typeKey, formData = {}) {
         PermissionFlagsBits.ReadMessageHistory,
         PermissionFlagsBits.AttachFiles,
         PermissionFlagsBits.EmbedLinks,
+        PermissionFlagsBits.MentionEveryone,
       ],
     },
     ...staffRoles.map((role) => ({
@@ -520,6 +714,13 @@ async function createTicketChannel(guild, user, typeKey, formData = {}) {
     })),
   ];
 
+  if (ticketPingRole && !staffRoles.has(ticketPingRole.id)) {
+    permissionOverwrites.push({
+      id: ticketPingRole.id,
+      allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory],
+    });
+  }
+
   const channel = await guild.channels.create({
     name: channelName,
     type: ChannelType.GuildText,
@@ -529,11 +730,21 @@ async function createTicketChannel(guild, user, typeKey, formData = {}) {
     reason: `Tiket baru dibuka oleh ${user.tag}`,
   });
 
+  ticketStore.upsertOpenTicket({
+    channelId: channel.id,
+    guildId: guild.id,
+    creatorId: user.id,
+    ticketCode: ticketCode.toUpperCase(),
+    categoryKey: type.id,
+    openCategoryId: activeCategory ? activeCategory.id : null,
+    originalName: channelName,
+  });
+
   const embed = new EmbedBuilder()
     .setTitle(`TIKET: ${type.label.toUpperCase()} [${ticketCode.toUpperCase()}]`)
     .setDescription(
       `Halo <@${user.id}>, selamat datang di saluran komunikasi tiket Anda!\n\n` +
-      `Tim developer kami telah diberitahu dan akan segera merespon kebutuhan Anda. Silakan sampaikan pertanyaan atau detail proyek Anda dengan jelas.`
+      `Tim kami telah diberitahu dan akan segera merespon kebutuhan Anda. Silakan sampaikan pertanyaan atau detail proyek Anda dengan jelas.`
     )
     .addFields(
       { name: "📋 Pembuat Tiket", value: `<@${user.id}> (\`${user.tag}\`)`, inline: true },
@@ -554,15 +765,19 @@ async function createTicketChannel(guild, user, typeKey, formData = {}) {
     embed.addFields({ name: "📝 Catatan / Keterangan", value: formData.description, inline: false });
   }
 
-  const projectDevRole = guild.roles.cache.find(
-    (r) => r.name.includes("Project Developer") && !r.name.includes("Lead")
-  ) || staffRoles.first();
+  if (!ticketPingRole) {
+    console.warn("[Ticket] Role 'Ticket Ping' belum ditemukan di server; jalankan npm run ticket:setup-role.");
+  }
 
-  const pingContent = `<@${user.id}> ${projectDevRole ? `<@&${projectDevRole.id}>` : ""}`;
+  const pingContent = `<@${user.id}> ${ticketPingRole ? `<@&${ticketPingRole.id}>` : ""}`;
 
   await channel.send({
     content: pingContent.trim(),
     embeds: [embed],
+    allowedMentions: {
+      users: [user.id],
+      roles: ticketPingRole ? [ticketPingRole.id] : [],
+    },
   });
 
   const logEmbed = new EmbedBuilder()
@@ -621,6 +836,318 @@ async function exportTranscriptMarkdown(channel) {
   return { fileName, filePath, count: allMessages.length };
 }
 
+function buildGraceActionRow(disabled = false) {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId("ticket_reopen")
+      .setLabel("Reopen")
+      .setEmoji("🔓")
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(disabled),
+    new ButtonBuilder()
+      .setCustomId("ticket_archive_now")
+      .setLabel("Archive Now")
+      .setEmoji("📦")
+      .setStyle(ButtonStyle.Primary)
+      .setDisabled(disabled)
+  );
+}
+
+function buildGracePeriodEmbed({ creatorId, graceEndsAt, reason, closeSource, transcriptFileName }) {
+  const unix = Math.floor(graceEndsAt / 1000);
+  const headerLine =
+    closeSource === "AUTO_IDLE_7D"
+      ? "Tiket ini ditutup otomatis karena tidak ada aktivitas selama **7 hari**."
+      : "Tiket ini telah ditutup oleh **tim kami**.";
+
+  const embed = new EmbedBuilder()
+    .setTitle("🔒 Tiket Telah Ditutup")
+    .setDescription(
+      `Terima kasih telah menghubungi **Sorevi Labs**. ${headerLine}\n\n` +
+        `Anda masih dapat membaca riwayat percakapan ini hingga **<t:${unix}:F>** (**<t:${unix}:R>**).\n\n` +
+        `Jika masih ada pertanyaan atau ingin melanjutkan diskusi, silakan hubungi tim kami sebelum waktu tersebut berakhir.`
+    )
+    .addFields(
+      { name: "Alasan Penutupan", value: reason || "Tidak ada alasan yang diberikan", inline: false }
+    )
+    .setColor(0xf59e0b)
+    .setFooter({ text: "Sorevi Labs • Helpdesk & Ticketing" })
+    .setTimestamp();
+
+  if (transcriptFileName) {
+    embed.addFields({
+      name: "File Transkrip Lokal",
+      value: `\`transcripts/${transcriptFileName}\``,
+      inline: false,
+    });
+  }
+
+  return embed;
+}
+
+function buildArchivedEmbed({ creatorId, archivedById, transcriptFileName }) {
+  const actorNote = archivedById
+    ? `Diarsipkan lebih cepat oleh <@${archivedById}>.`
+    : "Masa tunggu Read-Only 24 jam telah berakhir.";
+  const memberNote = creatorId
+    ? `Akses baca <@${creatorId}> telah dicabut.`
+    : "Akses baca pembuat tiket telah dicabut.";
+
+  const embed = new EmbedBuilder()
+    .setTitle("📦 Tiket Diarsipkan (Akses Ditutup)")
+    .setDescription(
+      `${actorNote}\n${memberNote}\n` +
+        `Channel ini tetap tersimpan rapi di kategori **Closed Tickets** untuk referensi tim.`
+    )
+    .setColor(0x64748b)
+    .setFooter({ text: "Sorevi Labs • Helpdesk & Ticketing" })
+    .setTimestamp();
+
+  if (transcriptFileName) {
+    embed.addFields({
+      name: "Transkrip Terbaru",
+      value: `\`transcripts/${transcriptFileName}\``,
+      inline: false,
+    });
+  }
+  return embed;
+}
+
+function buildReopenedEmbed({ creatorId, reopenedById }) {
+  return new EmbedBuilder()
+    .setTitle("🔓 Tiket Dibuka Kembali")
+    .setDescription(
+      `Tiket dibuka kembali oleh <@${reopenedById}>.\n` +
+        `${creatorId ? `<@${creatorId}> kini dapat mengirim pesan kembali.` : "Pembuat tiket dapat mengirim pesan kembali."} ` +
+        `Timer idle 7 hari telah di-reset.`
+    )
+    .setColor(0x2ecc71)
+    .setFooter({ text: "Sorevi Labs • Helpdesk & Ticketing" })
+    .setTimestamp();
+}
+
+const STATUS_META = {
+  OPEN: { label: "🟢 Aktif (OPEN)", color: 0x2ecc71 },
+  CLOSED_GRACE: { label: "🔒 Read-Only (24 Jam)", color: 0xf59e0b },
+  ARCHIVED: { label: "📦 Diarsipkan (ARCHIVED)", color: 0x64748b },
+  CONVERTED: { label: "🚀 Dialihkan ke Project / Garansi", color: 0x5865f2 },
+};
+
+function buildTicketStatusEmbed(ticket, idleCloseMs = config.ticketIdleCloseMs) {
+  const meta = STATUS_META[ticket.status] || { label: ticket.status, color: 0x3498db };
+  const lastActivityUnix = Math.floor((ticket.lastActivityAt || ticket.createdAt || Date.now()) / 1000);
+
+  const embed = new EmbedBuilder()
+    .setTitle(`🎫 STATUS TIKET [${ticket.ticketCode || "-"}]`)
+    .setColor(meta.color)
+    .addFields(
+      { name: "🔑 Kode Tiket", value: `\`${ticket.ticketCode || "-"}\``, inline: true },
+      { name: "📊 Status", value: meta.label, inline: true },
+      {
+        name: "👤 Pembuat Tiket",
+        value: ticket.creatorId ? `<@${ticket.creatorId}>` : "Tidak diketahui",
+        inline: true,
+      },
+      {
+        name: "💬 Aktivitas Terakhir",
+        value: `<t:${lastActivityUnix}:R> (<t:${lastActivityUnix}:f>)`,
+        inline: false,
+      }
+    )
+    .setFooter({ text: "Sorevi Labs • Helpdesk & Ticketing" })
+    .setTimestamp();
+
+  if (ticket.status === "OPEN") {
+    const idleUnix = Math.floor(((ticket.lastActivityAt || Date.now()) + idleCloseMs) / 1000);
+    embed.addFields({
+      name: "⏳ Auto-Close (7 Hari Idle)",
+      value: `<t:${idleUnix}:R> (<t:${idleUnix}:F>)`,
+      inline: false,
+    });
+  } else if (ticket.status === "CLOSED_GRACE" && ticket.graceEndsAt) {
+    const graceUnix = Math.floor(ticket.graceEndsAt / 1000);
+    embed.addFields({
+      name: "⏳ Masa Baca Berakhir (Read-Only)",
+      value: `<t:${graceUnix}:R> (<t:${graceUnix}:F>)`,
+      inline: false,
+    });
+    if (ticket.closeReason) {
+      embed.addFields({ name: "📝 Alasan Penutupan", value: ticket.closeReason, inline: false });
+    }
+  } else if (ticket.status === "ARCHIVED" && ticket.archivedAt) {
+    const archivedUnix = Math.floor(ticket.archivedAt / 1000);
+    embed.addFields({
+      name: "📦 Diarsipkan Pada",
+      value: `<t:${archivedUnix}:F> (<t:${archivedUnix}:R>)`,
+      inline: false,
+    });
+  }
+
+  return embed;
+}
+
+async function enterGracePeriodClose({
+  channel,
+  guild,
+  reason = "Tidak ada alasan yang diberikan",
+  actorUser = null,
+  closeSource = "MANUAL",
+}) {
+  if (inFlightChannels.has(channel.id)) {
+    return { ok: false, message: "Tiket sedang diproses, mohon tunggu sebentar." };
+  }
+  inFlightChannels.add(channel.id);
+
+  try {
+    const existing = ticketStore.getTicket(channel.id);
+    if (existing && (existing.status === "CLOSED_GRACE" || existing.status === "ARCHIVED")) {
+      return { ok: false, message: "Tiket ini sudah berada dalam status tertutup atau arsip." };
+    }
+
+    const now = Date.now();
+    const graceEndsAt = now + config.ticketGracePeriodMs;
+    const creatorId = extractTicketCreatorId(channel, guild);
+    const openCategoryId = existing?.openCategoryId || channel.parentId || null;
+    const originalName = existing?.originalName || channel.name;
+
+    const closedCategory = await getOrCreateClosedTicketsCategory(guild);
+    const staffRoles = await findStaffRoles(guild);
+    const botMember = guild.members.me || (await guild.members.fetchMe());
+
+    const graceOverwrites = [
+      {
+        id: guild.roles.everyone?.id || guild.id,
+        deny: [PermissionFlagsBits.ViewChannel],
+      },
+      {
+        id: botMember.id,
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.ManageChannels,
+          PermissionFlagsBits.ManageMessages,
+          PermissionFlagsBits.ReadMessageHistory,
+          PermissionFlagsBits.EmbedLinks,
+          PermissionFlagsBits.AttachFiles,
+          PermissionFlagsBits.MentionEveryone,
+        ],
+      },
+      ...staffRoles.map((r) => ({
+        id: r.id,
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.ReadMessageHistory,
+          PermissionFlagsBits.ManageMessages,
+          PermissionFlagsBits.EmbedLinks,
+          PermissionFlagsBits.AttachFiles,
+        ],
+      })),
+    ];
+
+    if (creatorId) {
+      graceOverwrites.push({
+        id: creatorId,
+        allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory],
+        deny: [
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.AddReactions,
+          PermissionFlagsBits.AttachFiles,
+          PermissionFlagsBits.SendMessagesInThreads,
+          PermissionFlagsBits.CreatePublicThreads,
+          PermissionFlagsBits.CreatePrivateThreads,
+        ],
+      });
+    }
+
+    if (closedCategory && channel.parentId !== closedCategory.id) {
+      await channel.setParent(closedCategory.id, { lockPermissions: false });
+    }
+    await channel.permissionOverwrites.set(
+      graceOverwrites,
+      `Tiket ditutup (Read-Only 24 jam): ${reason}`
+    );
+
+    const cleanName = channel.name.replace(/^[^\w-]+・?/, "");
+    const closedName = `🔒・${cleanName}`;
+
+    const closeEmbed = buildGracePeriodEmbed({
+      creatorId,
+      graceEndsAt,
+      reason,
+      closedById: actorUser?.id || null,
+      closeSource,
+    });
+
+    const graceMessage = await channel.send({
+      content: creatorId ? `<@${creatorId}>` : undefined,
+      embeds: [closeEmbed],
+      allowedMentions: {
+        users: creatorId ? [creatorId] : [],
+        roles: [],
+      },
+    });
+
+    ticketStore.markClosedGrace({
+      channelId: channel.id,
+      creatorId,
+      openCategoryId,
+      closedCategoryId: closedCategory ? closedCategory.id : null,
+      originalName,
+      graceEndsAt,
+      graceMessageId: graceMessage.id,
+      closeReason: reason,
+      closeSource,
+      now,
+    });
+
+    // Rename non-blocking agar rate-limit Discord (2x per 10 menit per channel)
+    // tidak menahan pengiriman embed penutupan atau penyimpanan state tiket.
+    if (channel.name !== closedName) {
+      channel.setName(closedName, "Rename channel ke Closed Tickets (Read-Only)").catch((err) => {
+        console.warn(`[Ticket] Skip/delay rename channel ${channel.id}: ${err.message}`);
+      });
+    }
+
+    const logEmbed = new EmbedBuilder()
+      .setTitle(closeSource === "AUTO_IDLE_7D" ? "Tiket Auto-Close (7 Hari Idle)" : "Tiket Ditutup (Read-Only 24 Jam)")
+      .addFields(
+        { name: "Nama Channel", value: `<#${channel.id}> (\`#${channel.name}\`)`, inline: true },
+        {
+          name: "Ditutup Oleh",
+          value: actorUser ? `${actorUser.tag} (<@${actorUser.id}>)` : "System (Idle 7 Hari)",
+          inline: true,
+        },
+        { name: "Alasan", value: reason, inline: false },
+        {
+          name: "Akhir Masa Baca",
+          value: `<t:${Math.floor(graceEndsAt / 1000)}:F> (<t:${Math.floor(graceEndsAt / 1000)}:R>)`,
+          inline: false,
+        }
+      )
+      .setColor(0xf59e0b)
+      .setTimestamp();
+
+    await logToTicketLogs(guild, logEmbed);
+
+    await logToBotLogs(guild, {
+      action: closeSource === "AUTO_IDLE_7D" ? "Auto-Close Tiket (Idle 7d)" : "Tutup Tiket (Grace 24h)",
+      userId: actorUser ? actorUser.id : guild.client.user.id,
+      channelId: channel.id,
+      details: `Alasan: ${reason}`,
+    });
+
+    try {
+      const warrantyService = require("./warrantyService");
+      warrantyService.handleManualTicketClose(channel.id);
+    } catch {}
+
+    return { ok: true, message: "Tiket ditutup dan masuk masa Read-Only 24 jam." };
+  } finally {
+    inFlightChannels.delete(channel.id);
+  }
+}
+
 async function closeTicket(interaction, reason = "Tidak ada alasan yang diberikan") {
   if (!isTicketChannel(interaction.channel)) {
     return interaction.reply({
@@ -633,17 +1160,155 @@ async function closeTicket(interaction, reason = "Tidak ada alasan yang diberika
   const guild = interaction.guild;
 
   await interaction.reply({
-    content: "Tiket sedang ditutup dan diarsipkan ke kategori Closed. Transkrip chat .md sedang disimpan...",
+    content: "Tiket sedang ditutup ke mode Read-Only 24 jam di kategori Closed Tickets...",
+    flags: MessageFlags.Ephemeral,
   });
 
   try {
-    const transcriptInfo = await exportTranscriptMarkdown(channel);
-    const closedCategory = await getOrCreateClosedTicketsCategory(guild);
+    const result = await enterGracePeriodClose({
+      channel,
+      guild,
+      reason,
+      actorUser: interaction.user,
+      closeSource: "MANUAL",
+    });
 
+    if (!result.ok) {
+      await interaction.editReply({ content: result.message });
+      return;
+    }
+
+    await interaction.editReply({
+      content: "Tiket berhasil ditutup. Pembuat tiket masih bisa membaca chat selama **24 jam** sebelum akses dicabut.",
+    });
+  } catch (err) {
+    console.error("Gagal menutup tiket:", err);
+    await interaction.editReply({
+      content: `Terjadi error saat menutup tiket: ${err.message}`,
+    }).catch(() => {});
+  }
+}
+
+async function reopenTicket(interaction) {
+  const channel = interaction.channel;
+  const guild = interaction.guild;
+  const stored = ticketStore.getTicket(channel.id);
+
+  if (!stored || stored.status !== "CLOSED_GRACE") {
+    return interaction.reply({
+      content: "Tiket ini tidak sedang berada dalam masa Read-Only 24 jam.",
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  const staffRoles = await findStaffRoles(guild);
+  const hasPingRole = await hasTicketPingRole(interaction.member, guild);
+  const creatorId = stored.creatorId || extractTicketCreatorId(channel, guild);
+  const canReopen =
+    isStaffMember(interaction.member, staffRoles) ||
+    hasPingRole ||
+    interaction.user.id === creatorId;
+
+  if (!canReopen) {
+    return interaction.reply({
+      content: "Hanya pembuat tiket atau staff yang dapat membuka kembali tiket ini.",
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  if (inFlightChannels.has(channel.id)) {
+    return interaction.reply({
+      content: "Tiket sedang diproses, coba sebentar lagi.",
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+  inFlightChannels.add(channel.id);
+
+  try {
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+    const activeCategory = stored.openCategoryId
+      ? await guild.channels.fetch(stored.openCategoryId).catch(() => null)
+      : await getOrCreateActiveTicketsCategory(guild);
+
+    if (activeCategory && channel.parentId !== activeCategory.id) {
+      await channel.setParent(activeCategory.id, { lockPermissions: false });
+    }
+
+    if (creatorId) {
+      await channel.permissionOverwrites.edit(creatorId, {
+        ViewChannel: true,
+        ReadMessageHistory: true,
+        SendMessages: true,
+        AddReactions: true,
+        AttachFiles: true,
+        EmbedLinks: true,
+        SendMessagesInThreads: true,
+      });
+    }
+
+    if (stored.graceMessageId) {
+      try {
+        const msg = await channel.messages.fetch(stored.graceMessageId);
+        if (msg.components && msg.components.length > 0) {
+          await msg.edit({ components: [buildGraceActionRow(true)] });
+        }
+      } catch {}
+    }
+
+    ticketStore.markReopened(channel.id);
+
+    await channel.send({
+      content: creatorId ? `<@${creatorId}>` : undefined,
+      embeds: [buildReopenedEmbed({ creatorId, reopenedById: interaction.user.id })],
+      allowedMentions: { users: creatorId ? [creatorId] : [], roles: [] },
+    });
+
+    // Rename non-blocking agar rate-limit Discord (2x per 10 menit per channel) tidak menahan reopen.
+    const cleanName = channel.name.replace(/^[^\w-]+・?/, "");
+    const targetName = stored.originalName || `🎫・${cleanName}`;
+    if (channel.name !== targetName) {
+      channel.setName(targetName, "Reopen ticket channel").catch((err) => {
+        console.warn(`[Ticket] Skip/delay rename reopen ${channel.id}: ${err.message}`);
+      });
+    }
+
+    await logToBotLogs(guild, {
+      action: "Reopen Tiket",
+      userId: interaction.user.id,
+      channelId: channel.id,
+      details: "Tiket dibuka kembali dari masa Read-Only 24 jam",
+    });
+
+    await interaction.editReply({ content: "Tiket berhasil dibuka kembali." });
+  } catch (err) {
+    console.error("Gagal reopen tiket:", err);
+    await interaction.editReply({ content: `Gagal membuka kembali tiket: ${err.message}` }).catch(() => {});
+  } finally {
+    inFlightChannels.delete(channel.id);
+  }
+}
+
+async function finalizeArchiveChannel({ channel, guild, archivedById = null }) {
+  if (inFlightChannels.has(channel.id)) {
+    return { ok: false, message: "Tiket sedang diproses, mohon tunggu sebentar." };
+  }
+  inFlightChannels.add(channel.id);
+
+  try {
+    const stored = ticketStore.getTicket(channel.id);
+    if (stored && stored.status === "ARCHIVED") {
+      return { ok: false, message: "Tiket ini sudah diarsipkan." };
+    }
+
+    const creatorId = stored?.creatorId || extractTicketCreatorId(channel, guild);
+    const transcriptFileName = null;
+
+    const closedCategory = await getOrCreateClosedTicketsCategory(guild);
     const staffRoles = await findStaffRoles(guild);
     const botMember = guild.members.me || (await guild.members.fetchMe());
 
-    const closedOverwrites = [
+    const archivedOverwrites = [
       {
         id: guild.roles.everyone?.id || guild.id,
         deny: [PermissionFlagsBits.ViewChannel],
@@ -655,6 +1320,7 @@ async function closeTicket(interaction, reason = "Tidak ada alasan yang diberika
           PermissionFlagsBits.SendMessages,
           PermissionFlagsBits.ManageChannels,
           PermissionFlagsBits.ManageMessages,
+          PermissionFlagsBits.ReadMessageHistory,
         ],
       },
       ...staffRoles.map((r) => ({
@@ -668,58 +1334,152 @@ async function closeTicket(interaction, reason = "Tidak ada alasan yang diberika
       })),
     ];
 
-    const cleanName = channel.name.replace(/^[^\w-]+・?/, "");
-    await channel.edit({
-      name: `🔒・${cleanName}`,
-      parent: closedCategory ? closedCategory.id : null,
-      permissionOverwrites: closedOverwrites,
-      reason: `Tiket ditutup oleh ${interaction.user.tag}: ${reason}`,
+    if (creatorId) {
+      archivedOverwrites.push({
+        id: creatorId,
+        deny: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.ReadMessageHistory,
+        ],
+      });
+    }
+
+    if (closedCategory && channel.parentId !== closedCategory.id) {
+      await channel.setParent(closedCategory.id, { lockPermissions: false });
+    }
+    await channel.permissionOverwrites.set(
+      archivedOverwrites,
+      archivedById ? `Tiket diarsipkan oleh ${archivedById}` : "Masa Read-Only 24 jam berakhir"
+    );
+
+    if (stored?.graceMessageId) {
+      try {
+        const msg = await channel.messages.fetch(stored.graceMessageId);
+        await msg.edit({ components: [buildGraceActionRow(true)] });
+      } catch {}
+    }
+
+    ticketStore.markArchived(channel.id);
+
+    await channel.send({
+      embeds: [
+        buildArchivedEmbed({
+          creatorId,
+          archivedById,
+          transcriptFileName,
+        }),
+      ],
     });
-
-    const closeEmbed = new EmbedBuilder()
-      .setTitle("Tiket Telah Ditutup & Diarsipkan")
-      .setDescription(
-        `Tiket ini telah resmi ditutup oleh <@${interaction.user.id}>.\n` +
-        `Hak akses member telah dicabut dan riwayat percakapan telah disimpan di server lokal.`
-      )
-      .addFields(
-        { name: "Alasan Penutupan", value: reason, inline: false },
-        { name: "File Transkrip Lokal", value: `\`transcripts/${transcriptInfo.fileName}\``, inline: false }
-      )
-      .setColor(0x7f8c8d)
-      .setTimestamp();
-
-    await channel.send({ embeds: [closeEmbed] });
-
-    const logEmbed = new EmbedBuilder()
-      .setTitle("Tiket Ditutup & Diarsipkan")
-      .addFields(
-        { name: "Nama Channel", value: `<#${channel.id}> (\`#${channel.name}\`)`, inline: true },
-        { name: "Ditutup Oleh", value: `${interaction.user.tag} (<@${interaction.user.id}>)`, inline: true },
-        { name: "Alasan", value: reason, inline: false },
-        { name: "Transkrip Disimpan", value: `\`transcripts/${transcriptInfo.fileName}\` (${transcriptInfo.count} pesan)`, inline: false }
-      )
-      .setColor(0xe74c3c)
-      .setTimestamp();
-
-    await logToTicketLogs(guild, logEmbed);
 
     await logToBotLogs(guild, {
-      action: "Tutup Tiket",
-      userId: interaction.user.id,
+      action: archivedById ? "Archive Tiket (Manual)" : "Archive Tiket (Auto 24h)",
+      userId: archivedById || guild.client.user.id,
       channelId: channel.id,
-      details: `Alasan: ${reason}`,
+      details: "Akses user dicabut; channel tetap tersimpan di Closed Tickets",
     });
 
-    try {
-      const warrantyService = require("./warrantyService");
-      warrantyService.handleManualTicketClose(channel.id);
-    } catch {}
-  } catch (err) {
-    console.error("Gagal menutup tiket:", err);
-    await channel.send({
-      content: `Terjadi error saat mengarsipkan tiket: ${err.message}`,
+    return { ok: true, message: "Tiket diarsipkan dan akses member telah dicabut (channel tetap tersimpan)." };
+  } finally {
+    inFlightChannels.delete(channel.id);
+  }
+}
+
+async function archiveTicketNow(interaction) {
+  const guild = interaction.guild;
+  const staffRoles = await findStaffRoles(guild);
+  const hasPingRole = await hasTicketPingRole(interaction.member, guild);
+  if (!isStaffMember(interaction.member, staffRoles) && !hasPingRole) {
+    return interaction.reply({
+      content: "Hanya tim/staff yang dapat mengarsipkan tiket lebih cepat.",
+      flags: MessageFlags.Ephemeral,
     });
+  }
+
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+  try {
+    const result = await finalizeArchiveChannel({
+      channel: interaction.channel,
+      guild,
+      archivedById: interaction.user.id,
+    });
+    await interaction.editReply({ content: result.message });
+  } catch (err) {
+    console.error("Gagal archive ticket:", err);
+    await interaction.editReply({ content: `Gagal mengarsipkan tiket: ${err.message}` }).catch(() => {});
+  }
+}
+
+async function recordTicketActivity(message) {
+  if (!message || message.author?.bot || !message.guildId) return false;
+  const channel = message.channel;
+  if (!channel || channel.type !== ChannelType.GuildText) return false;
+
+  const existing = ticketStore.getTicket(channel.id);
+  if (existing) {
+    if (existing.status !== "OPEN") return false;
+    return ticketStore.touchActivity(channel.id, message.createdTimestamp);
+  }
+
+  const parentName = channel.parent?.name || "";
+  if (parentName.includes("ACTIVE TICKETS")) {
+    const creatorId = extractTicketCreatorId(channel, message.guild);
+    ticketStore.upsertOpenTicket({
+      channelId: channel.id,
+      guildId: message.guildId,
+      creatorId,
+      openCategoryId: channel.parentId,
+      originalName: channel.name,
+      now: message.createdTimestamp,
+    });
+    return true;
+  }
+
+  return false;
+}
+
+async function checkTicketTimers(client) {
+  const now = Date.now();
+
+  const expiredOpen = ticketStore.findExpiredOpenTickets(config.ticketIdleCloseMs, now);
+  for (const record of expiredOpen) {
+    try {
+      const channel = await client.channels.fetch(record.channelId).catch(() => null);
+      if (!channel || !channel.isTextBased() || !channel.guild) {
+        ticketStore.markArchived(record.channelId, now);
+        continue;
+      }
+
+      await enterGracePeriodClose({
+        channel,
+        guild: channel.guild,
+        reason: "Tidak ada aktivitas selama 7 hari (Auto-Close)",
+        actorUser: null,
+        closeSource: "AUTO_IDLE_7D",
+      });
+    } catch (err) {
+      console.error(`[TicketTimer] Gagal auto-close tiket ${record.channelId}:`, err.message);
+    }
+  }
+
+  const expiredGrace = ticketStore.findExpiredGraceTickets(now);
+  for (const record of expiredGrace) {
+    try {
+      const channel = await client.channels.fetch(record.channelId).catch(() => null);
+      if (!channel || !channel.isTextBased() || !channel.guild) {
+        ticketStore.markArchived(record.channelId, now);
+        continue;
+      }
+
+      await finalizeArchiveChannel({
+        channel,
+        guild: channel.guild,
+        archivedById: null,
+      });
+    } catch (err) {
+      console.error(`[TicketTimer] Gagal archive tiket ${record.channelId}:`, err.message);
+    }
   }
 }
 
@@ -788,6 +1548,8 @@ async function acceptTicketAsProject(interaction, { projectName, estimation, tot
     topic: channelTopic.slice(0, 1024),
     reason: `Tiket di-accept menjadi project aktif oleh ${interaction.user.tag}`,
   });
+
+  ticketStore.markConverted(channel.id);
 
   // 2. Beri role Verified Client ke klien
   if (clientUser) {
@@ -894,6 +1656,8 @@ async function handoverTicket(interaction, { projectName, notes, durationDays })
     actorUser: interaction.user,
   });
 
+  ticketStore.markConverted(channel.id);
+
   if (interaction.deferred || interaction.replied) {
     await interaction.editReply({
       content: `Masa garansi & full support resmi diaktifkan selama ${durationDays || 7} hari untuk **${pName}**.`,
@@ -919,8 +1683,25 @@ function buildActiveTicketControlsEmbed(channel) {
     .setFooter({ text: "Sorevi Labs • Ticket Controls (Ephemeral)" });
 }
 
-function buildClosedTicketControls() {
-  return new ActionRowBuilder().addComponents(
+function buildClosedTicketControls(isGrace = false) {
+  const buttons = [];
+
+  if (isGrace) {
+    buttons.push(
+      new ButtonBuilder()
+        .setCustomId("ticket_reopen")
+        .setLabel("Reopen")
+        .setEmoji("🔓")
+        .setStyle(ButtonStyle.Success),
+      new ButtonBuilder()
+        .setCustomId("ticket_archive_now")
+        .setLabel("Archive Now")
+        .setEmoji("📦")
+        .setStyle(ButtonStyle.Secondary)
+    );
+  }
+
+  buttons.push(
     new ButtonBuilder()
       .setCustomId("ticket_transcript")
       .setLabel("Download Transkrip")
@@ -932,17 +1713,27 @@ function buildClosedTicketControls() {
       .setEmoji("🗑️")
       .setStyle(ButtonStyle.Danger)
   );
+
+  return new ActionRowBuilder().addComponents(...buttons);
 }
 
-function buildClosedTicketControlsEmbed(channel) {
+function buildClosedTicketControlsEmbed(channel, ticket = null) {
+  const isGrace = ticket?.status === "CLOSED_GRACE";
+  const graceLine =
+    isGrace && ticket.graceEndsAt
+      ? `\n\n⏳ **Sisa masa baca klien:** <t:${Math.floor(ticket.graceEndsAt / 1000)}:R> (<t:${Math.floor(ticket.graceEndsAt / 1000)}:F>)\n` +
+        `• **🔓 Reopen:** Buka kembali tiket & kembalikan akses kirim pesan klien.\n` +
+        `• **📦 Archive Now:** Akhiri masa tunggu sekarang & cabut akses baca klien.`
+      : "";
+
   return new EmbedBuilder()
     .setTitle("🔒 KONTROL ARSIP TIKET (CLOSED)")
     .setDescription(
-      `Channel ini merupakan tiket yang telah ditutup (<#${channel.id}>).\n\n` +
-      `Gunakan tombol di bawah untuk mengunduh riwayat transkrip atau menghapus channel secara permanen jika sudah selesai.`
+      `Channel ini merupakan tiket yang telah ditutup (<#${channel.id}>).${graceLine}\n\n` +
+      `Gunakan tombol di bawah untuk mengelola tiket, mengunduh transkrip, atau menghapus channel secara permanen.`
     )
-    .setColor(0x7f8c8d)
-    .setFooter({ text: "Sorevi Labs • Closed Ticket Controls" });
+    .setColor(isGrace ? 0xf59e0b : 0x7f8c8d)
+    .setFooter({ text: "Sorevi Labs • Closed Ticket Controls (Ephemeral)" });
 }
 
 async function deleteClosedTicket(interaction) {
@@ -989,6 +1780,19 @@ module.exports = {
   createTicketChannel,
   exportTranscriptMarkdown,
   closeTicket,
+  reopenTicket,
+  archiveTicketNow,
+  enterGracePeriodClose,
+  finalizeArchiveChannel,
+  recordTicketActivity,
+  checkTicketTimers,
+  findTicketPingRole,
+  hasManageChannelsPermission,
+  hasTicketPingRole,
+  canAccessTicketControls,
+  buildGracePeriodEmbed,
+  buildGraceActionRow,
+  buildTicketStatusEmbed,
   deleteClosedTicket,
   isTicketChannel,
   logToBotLogs,

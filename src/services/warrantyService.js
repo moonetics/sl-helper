@@ -443,13 +443,6 @@ async function completeWarrantyAndArchiveToCompleted(channel, guild, { projectNa
     await projectService.assignVerifiedClientRole(guild, clientId);
   }
 
-  let transcriptInfo = { fileName: "transcript.md", count: 0 };
-  try {
-    transcriptInfo = await ticketService.exportTranscriptMarkdown(channel);
-  } catch (err) {
-    console.error("Gagal export transcript saat penyelesaian garansi:", err.message);
-  }
-
   const cleanSlug = channel.name.replace(/^[^\w-]+・?/, "").replace(/^prj-/, "");
   const newChannelName = `📁・prj-${cleanSlug}`;
 
@@ -500,7 +493,6 @@ async function completeWarrantyAndArchiveToCompleted(channel, guild, { projectNa
     )
     .addFields(
       { name: "Status Channel", value: "Diarsipkan (Read-Only)", inline: true },
-      { name: "Transkrip Percakapan", value: `\`transcripts/${transcriptInfo.fileName}\` (${transcriptInfo.count} pesan)`, inline: false },
       { name: "Catatan Akhir", value: notes || "Pengerjaan & masa garansi selesai secara tuntas", inline: false }
     )
     .setColor(0x2ecc71)
@@ -514,8 +506,7 @@ async function completeWarrantyAndArchiveToCompleted(channel, guild, { projectNa
     .addFields(
       { name: "Project", value: projectName, inline: true },
       { name: "Channel", value: `<#${channel.id}> (\`#${newChannelName}\`)`, inline: true },
-      { name: "Client", value: clientId ? `<@${clientId}>` : "N/A", inline: true },
-      { name: "Transkrip Disimpan", value: `\`transcripts/${transcriptInfo.fileName}\``, inline: false }
+      { name: "Client", value: clientId ? `<@${clientId}>` : "N/A", inline: true }
     )
     .setColor(0x2ecc71)
     .setTimestamp();

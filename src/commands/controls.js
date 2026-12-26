@@ -1,16 +1,15 @@
 const {
   MessageFlags,
-  PermissionFlagsBits,
   SlashCommandBuilder,
 } = require("discord.js");
 const ticketService = require("../services/ticketService");
+const ticketStore = require("../services/ticketStore");
 const projectService = require("../services/projectService");
 const warrantyService = require("../services/warrantyService");
 
 const data = new SlashCommandBuilder()
   .setName("controls")
-  .setDescription("Munculkan tombol panel kontrol interaktif (Khusus Admin/Staff, Ephemeral)")
-  .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels);
+  .setDescription("Munculkan tombol panel kontrol interaktif (Ephemeral)");
 
 async function execute(interaction) {
   if (!interaction.inGuild()) {
@@ -20,9 +19,9 @@ async function execute(interaction) {
     });
   }
 
-  if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageChannels)) {
+  if (!(await ticketService.canAccessTicketControls(interaction))) {
     return interaction.reply({
-      content: "Anda membutuhkan permission `Manage Channels` untuk memunculkan panel kontrol.",
+      content: "Anda membutuhkan permission `Manage Channels` atau role `Ticket Ping` untuk memunculkan panel kontrol.",
       flags: MessageFlags.Ephemeral,
     });
   }
@@ -72,8 +71,10 @@ async function execute(interaction) {
     channel.name.startsWith("closed-") ||
     channel.name.startsWith("🔒・")
   ) {
-    const embed = ticketService.buildClosedTicketControlsEmbed(channel);
-    const components = ticketService.buildClosedTicketControls();
+    const ticket = ticketStore.getTicket(channel.id);
+    const isGrace = ticket?.status === "CLOSED_GRACE";
+    const embed = ticketService.buildClosedTicketControlsEmbed(channel, ticket);
+    const components = ticketService.buildClosedTicketControls(isGrace);
     return interaction.reply({
       embeds: [embed],
       components: [components],
