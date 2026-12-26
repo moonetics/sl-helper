@@ -560,11 +560,10 @@ async function completeProject(interaction, notes = "Project selesai & serah ter
   }
 
   await interaction.reply({
-    content: "Sedang menyelesaikan project, menyimpan transkrip, dan memindahkan ke kategori Completed Projects...",
+    content: "Sedang menyelesaikan project dan memindahkan ke kategori Completed Projects...",
   });
 
   try {
-    const transcriptInfo = await exportProjectTranscriptMarkdown(channel);
     const completedCategory = await getOrCreateCompletedProjectsCategory(guild);
 
     const cleanSlug = channel.name.replace(/^[^\w-]+・?/, "").replace(/^prj-/, "");
@@ -594,7 +593,6 @@ async function completeProject(interaction, notes = "Project selesai & serah ter
       )
       .addFields(
         { name: "Catatan Penyelesaian", value: notes || "Tidak ada catatan", inline: false },
-        { name: "Transkrip Percakapan", value: `\`transcripts/${transcriptInfo.fileName}\` (${transcriptInfo.count} pesan)`, inline: false },
         { name: "Client", value: clientId ? `<@${clientId}>` : "N/A", inline: true }
       )
       .setColor(0x2ecc71)
@@ -608,8 +606,7 @@ async function completeProject(interaction, notes = "Project selesai & serah ter
       .addFields(
         { name: "Channel", value: `<#${channel.id}> (\`#${channel.name}\`)`, inline: true },
         { name: "Diselesaikan Oleh", value: `${interaction.user.tag} (<@${interaction.user.id}>)`, inline: true },
-        { name: "Catatan", value: notes, inline: false },
-        { name: "Transkrip Disimpan", value: `\`transcripts/${transcriptInfo.fileName}\``, inline: false }
+        { name: "Catatan", value: notes, inline: false }
       )
       .setColor(0x2ecc71)
       .setTimestamp();

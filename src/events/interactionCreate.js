@@ -1,4 +1,4 @@
-const { Events, MessageFlags, PermissionFlagsBits } = require("discord.js");
+const { Events, MessageFlags } = require("discord.js");
 const ticketService = require("../services/ticketService");
 const projectService = require("../services/projectService");
 const warrantyService = require("../services/warrantyService");
@@ -66,6 +66,13 @@ module.exports = {
 
       // B. Tombol Kategori Tiket Manual oleh Staff
       if (customId.startsWith("ticket_manual_open_")) {
+        if (!(await ticketService.canAccessTicketControls(interaction))) {
+          return interaction.reply({
+            content: "Anda membutuhkan permission `Manage Channels` atau role `Ticket Ping` untuk membuat tiket manual.",
+            flags: MessageFlags.Ephemeral,
+          });
+        }
+
         try {
           const parts = customId.replace("ticket_manual_open_", "").split("_");
           const typeKey = parts[0];
@@ -82,9 +89,9 @@ module.exports = {
 
       // C. Tombol Accept Project dari Tiket
       if (customId === "ticket_accept") {
-        if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageChannels)) {
+        if (!(await ticketService.canAccessTicketControls(interaction))) {
           return interaction.reply({
-            content: "Anda membutuhkan permission Manage Channels untuk meng-accept project tiket.",
+            content: "Anda membutuhkan permission `Manage Channels` atau role `Ticket Ping` untuk meng-accept project tiket.",
             flags: MessageFlags.Ephemeral,
           });
         }
@@ -102,9 +109,9 @@ module.exports = {
 
       // D. Tombol Serah Terima & Garansi dari Project Workspace
       if (customId === "project_handover") {
-        if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageChannels)) {
+        if (!(await ticketService.canAccessTicketControls(interaction))) {
           return interaction.reply({
-            content: "Anda membutuhkan permission Manage Channels untuk serah terima & mulai garansi.",
+            content: "Anda membutuhkan permission `Manage Channels` atau role `Ticket Ping` untuk serah terima & mulai garansi.",
             flags: MessageFlags.Ephemeral,
           });
         }
@@ -127,9 +134,9 @@ module.exports = {
 
       // E. Tombol Selesaikan Project Langsung
       if (customId === "project_complete") {
-        if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageChannels)) {
+        if (!(await ticketService.canAccessTicketControls(interaction))) {
           return interaction.reply({
-            content: "Anda membutuhkan permission Manage Channels untuk menyelesaikan project.",
+            content: "Anda membutuhkan permission `Manage Channels` atau role `Ticket Ping` untuk menyelesaikan project.",
             flags: MessageFlags.Ephemeral,
           });
         }
@@ -146,9 +153,9 @@ module.exports = {
 
       // F. Tombol Update Pembayaran Project
       if (customId === "project_payment") {
-        if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageChannels)) {
+        if (!(await ticketService.canAccessTicketControls(interaction))) {
           return interaction.reply({
-            content: "Anda membutuhkan permission Manage Channels untuk meng-update pembayaran project.",
+            content: "Anda membutuhkan permission `Manage Channels` atau role `Ticket Ping` untuk meng-update pembayaran project.",
             flags: MessageFlags.Ephemeral,
           });
         }
@@ -182,9 +189,9 @@ module.exports = {
 
       // H. Tombol Sesuaikan Masa Garansi (Add / Subtract / Set)
       if (customId === "warranty_modify") {
-        if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageChannels)) {
+        if (!(await ticketService.canAccessTicketControls(interaction))) {
           return interaction.reply({
-            content: "Anda membutuhkan permission Manage Channels untuk menyesuaikan masa garansi.",
+            content: "Anda membutuhkan permission `Manage Channels` atau role `Ticket Ping` untuk menyesuaikan masa garansi.",
             flags: MessageFlags.Ephemeral,
           });
         }
@@ -201,9 +208,9 @@ module.exports = {
 
       // I. Tombol Selesaikan Garansi & Pindah ke Completed
       if (customId === "warranty_complete") {
-        if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageChannels)) {
+        if (!(await ticketService.canAccessTicketControls(interaction))) {
           return interaction.reply({
-            content: "Anda membutuhkan permission Manage Channels untuk menyelesaikan garansi.",
+            content: "Anda membutuhkan permission `Manage Channels` atau role `Ticket Ping` untuk menyelesaikan garansi.",
             flags: MessageFlags.Ephemeral,
           });
         }
@@ -222,7 +229,17 @@ module.exports = {
         return;
       }
 
-      // J. Tombol Export Transkrip
+      // J. Tombol Reopen Tiket dari Grace Period 24 Jam
+      if (customId === "ticket_reopen") {
+        return ticketService.reopenTicket(interaction);
+      }
+
+      // K. Tombol Archive Now (Akhiri Grace Period 24 Jam Lebih Cepat)
+      if (customId === "ticket_archive_now") {
+        return ticketService.archiveTicketNow(interaction);
+      }
+
+      // L. Tombol Export Transkrip
       if (customId === "ticket_transcript" || customId === "project_transcript") {
         try {
           await interaction.deferReply({ flags: MessageFlags.Ephemeral });
@@ -239,9 +256,9 @@ module.exports = {
 
       // K. Tombol Hapus Closed / Completed Ticket Permanen
       if (customId === "closed_ticket_delete") {
-        if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageChannels)) {
+        if (!(await ticketService.canAccessTicketControls(interaction))) {
           return interaction.reply({
-            content: "Anda membutuhkan permission Manage Channels untuk menghapus channel.",
+            content: "Anda membutuhkan permission `Manage Channels` atau role `Ticket Ping` untuk menghapus channel.",
             flags: MessageFlags.Ephemeral,
           });
         }
@@ -283,6 +300,13 @@ module.exports = {
 
       // B. Modal Submit Tiket Manual oleh Staff
       if (interaction.customId.startsWith("modal_manual_ticket_submit_")) {
+        if (!(await ticketService.canAccessTicketControls(interaction))) {
+          return interaction.reply({
+            content: "Anda membutuhkan permission `Manage Channels` atau role `Ticket Ping` untuk membuat tiket manual.",
+            flags: MessageFlags.Ephemeral,
+          });
+        }
+
         const parts = interaction.customId.replace("modal_manual_ticket_submit_", "").split("_");
         const typeKey = parts[0];
         const targetUserId = parts[1];

@@ -16,6 +16,7 @@ const soreviRoleBlueprint = [
   { name: "Studio Partner", color: "#7289DA", hoist: true, mentionable: false },
   { name: "Sorevi Community", color: "#00D2D3", hoist: true, mentionable: false },
   { name: "Sorevi Assistant", color: "#5865F2", hoist: true, mentionable: false },
+  { name: "Ticket Ping", color: "#5865F2", hoist: false, mentionable: false },
 ];
 
 const soreviChannelBlueprint = [
