@@ -44,6 +44,12 @@ function createTicketStore(dbPath = DEFAULT_DB_PATH) {
     categoryKey = "general",
     openCategoryId = null,
     originalName = null,
+    buyerName = null,
+    customName = null,
+    creatorPendingJoin = false,
+    createdByStaff = false,
+    extraUserIds = [],
+    pendingUserIds = [],
     now = Date.now(),
   }) {
     const records = loadAll();
@@ -61,6 +67,11 @@ function createTicketStore(dbPath = DEFAULT_DB_PATH) {
       openCategoryId,
       closedCategoryId: null,
       originalName,
+      buyerName: buyerName || customName || null,
+      creatorPendingJoin: Boolean(creatorPendingJoin),
+      createdByStaff: Boolean(createdByStaff),
+      extraUserIds: Array.from(new Set((extraUserIds || []).filter(Boolean))),
+      pendingUserIds: Array.from(new Set((pendingUserIds || []).filter(Boolean))),
       status: "OPEN",
       createdAt: now,
       lastActivityAt: now,
@@ -196,6 +207,120 @@ function createTicketStore(dbPath = DEFAULT_DB_PATH) {
     return true;
   }
 
+  function setCreatorPendingJoin(channelId, pending) {
+    const records = loadAll();
+    const ticket = records.find((t) => t.channelId === channelId);
+    if (!ticket) return false;
+    ticket.creatorPendingJoin = Boolean(pending);
+    saveAll(records);
+    return true;
+  }
+
+  function addExtraUser(channelId, userId, { pendingJoin = false, fallbackMeta = null } = {}) {
+    if (!channelId || !userId) return null;
+    const records = loadAll();
+    let ticket = records.find((t) => t.channelId === channelId);
+    if (!ticket && fallbackMeta) {
+      const now = Date.now();
+      ticket = {
+        channelId,
+        guildId: fallbackMeta.guildId || null,
+        creatorId: fallbackMeta.creatorId || null,
+        ticketCode: fallbackMeta.ticketCode || "",
+        categoryKey: fallbackMeta.categoryKey || "general",
+        openCategoryId: fallbackMeta.openCategoryId || null,
+        closedCategoryId: null,
+        originalName: fallbackMeta.originalName || null,
+        buyerName: fallbackMeta.buyerName || null,
+        creatorPendingJoin: false,
+        extraUserIds: [],
+        pendingUserIds: [],
+        status: fallbackMeta.status || "CONVERTED",
+        createdAt: now,
+        lastActivityAt: now,
+        closedAt: null,
+        graceEndsAt: null,
+        graceMessageId: null,
+        closeReason: null,
+        closeSource: null,
+        archivedAt: null,
+      };
+      records.push(ticket);
+    }
+    if (!ticket) return null;
+
+    const extras = new Set(Array.isArray(ticket.extraUserIds) ? ticket.extraUserIds : []);
+    extras.add(userId);
+    ticket.extraUserIds = Array.from(extras);
+
+    const pendings = new Set(Array.isArray(ticket.pendingUserIds) ? ticket.pendingUserIds : []);
+    if (pendingJoin) {
+      pendings.add(userId);
+    } else {
+      pendings.delete(userId);
+    }
+    ticket.pendingUserIds = Array.from(pendings);
+
+    saveAll(records);
+    return ticket;
+  }
+
+  function removeExtraUser(channelId, userId) {
+    if (!channelId || !userId) return null;
+    const records = loadAll();
+    const ticket = records.find((t) => t.channelId === channelId);
+    if (!ticket) return null;
+
+    ticket.extraUserIds = (Array.isArray(ticket.extraUserIds) ? ticket.extraUserIds : []).filter(
+      (id) => id !== userId
+    );
+    ticket.pendingUserIds = (Array.isArray(ticket.pendingUserIds) ? ticket.pendingUserIds : []).filter(
+      (id) => id !== userId
+    );
+
+    saveAll(records);
+    return ticket;
+  }
+
+  function setUserPendingJoin(channelId, userId, pending) {
+    const records = loadAll();
+    const ticket = records.find((t) => t.channelId === channelId);
+    if (!ticket || !userId) return false;
+    if (ticket.creatorId === userId) {
+      ticket.creatorPendingJoin = Boolean(pending);
+    }
+    const pendings = new Set(Array.isArray(ticket.pendingUserIds) ? ticket.pendingUserIds : []);
+    if (pending) {
+      pendings.add(userId);
+    } else {
+      pendings.delete(userId);
+    }
+    ticket.pendingUserIds = Array.from(pendings);
+    saveAll(records);
+    return true;
+  }
+
+  function findTicketsByCreator(creatorId, guildId = null) {
+    if (!creatorId) return [];
+    return loadAll().filter(
+      (t) =>
+        t.creatorId === creatorId &&
+        (!guildId || !t.guildId || t.guildId === guildId) &&
+        t.status !== "ARCHIVED"
+    );
+  }
+
+  function findTicketsByUser(userId, guildId = null) {
+    if (!userId) return [];
+    return loadAll().filter((t) => {
+      if (guildId && t.guildId && t.guildId !== guildId) return false;
+      if (t.status === "ARCHIVED") return false;
+      const isCreator = t.creatorId === userId;
+      const isExtra = Array.isArray(t.extraUserIds) && t.extraUserIds.includes(userId);
+      return isCreator || isExtra;
+    });
+  }
+
   function findExpiredOpenTickets(idleCloseMs, now = Date.now()) {
     const cutoff = now - idleCloseMs;
     return loadAll().filter(
@@ -222,6 +347,12 @@ function createTicketStore(dbPath = DEFAULT_DB_PATH) {
     markReopened,
     markArchived,
     markConverted,
+    setCreatorPendingJoin,
+    setUserPendingJoin,
+    addExtraUser,
+    removeExtraUser,
+    findTicketsByCreator,
+    findTicketsByUser,
     findExpiredOpenTickets,
     findExpiredGraceTickets,
   };

@@ -314,10 +314,12 @@ module.exports = {
         const subject = interaction.fields.getTextInputValue("input_subject") || "";
         const project = interaction.fields.getTextInputValue("input_project") || "";
         const description = interaction.fields.getTextInputValue("input_description") || "";
+        const buyerName = ticketService.consumePendingManualBuyerName(interaction.user.id, targetUserId);
 
         try {
           await interaction.deferReply({ flags: MessageFlags.Ephemeral });
           const targetUser = await interaction.client.users.fetch(targetUserId);
+          const userInGuild = await ticketService.isMemberInGuild(interaction.guild, targetUser.id);
 
           const channel = await ticketService.createTicketChannel(
             interaction.guild,
@@ -327,18 +329,25 @@ module.exports = {
               subject,
               project,
               description,
+              buyerName,
+              createdByStaff: true,
+              createdByUser: interaction.user,
             }
           );
 
+          const pendingNote = userInGuild
+            ? ""
+            : "\n*(User belum join server — akses channel akan otomatis diberikan saat dia join.)*";
+
           await interaction.editReply({
-            content: `Tiket manual untuk <@${targetUser.id}> berhasil dibuat di <#${channel.id}>.`,
+            content: `Tiket manual untuk <@${targetUser.id}> berhasil dibuat di <#${channel.id}>.${pendingNote}`,
           });
 
           await ticketService.logToBotLogs(interaction.guild, {
             action: "Buat Tiket Manual",
             userId: interaction.user.id,
             channelId: channel.id,
-            details: `Untuk <@${targetUser.id}> (${subject})`,
+            details: `Untuk <@${targetUser.id}> (${subject})${buyerName ? ` | Buyer: ${buyerName}` : ""}${userInGuild ? "" : " | Pending Join"}`,
           });
         } catch (error) {
           console.error("Error creating manual ticket modal:", error);

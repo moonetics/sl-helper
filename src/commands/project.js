@@ -50,7 +50,7 @@ const data = new SlashCommandBuilder()
       .addUserOption((opt) =>
         opt
           .setName("pic")
-          .setDescription("Developer PIC penanggung jawab (default: diri sendiri)")
+          .setDescription("PIC penanggung jawab (default: diri sendiri)")
           .setRequired(false)
       )
       .addStringOption((opt) =>

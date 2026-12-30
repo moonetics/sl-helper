@@ -4,8 +4,50 @@ const {
   SlashCommandBuilder,
 } = require("discord.js");
 const { config } = require("../config");
+const projectService = require("../services/projectService");
 const ticketService = require("../services/ticketService");
 const ticketStore = require("../services/ticketStore");
+
+function canManageChannelAccess(channel) {
+  if (!channel) return false;
+  const parentName = channel.parent?.name || "";
+  return (
+    ticketService.isTicketChannel(channel) ||
+    projectService.isProjectChannel(channel) ||
+    parentName.includes("ACTIVE WARRANTY") ||
+    parentName.includes("CLOSED TICKETS") ||
+    parentName.includes("COMPLETED PROJECTS")
+  );
+}
+
+async function resolveTargetUser(interaction) {
+  const userOption = interaction.options.getUser("user");
+  const userIdOption = interaction.options.getString("user_id");
+
+  if (!userOption && !userIdOption) {
+    return { error: "Harap isi salah satu: `user` atau `user_id`." };
+  }
+
+  if (userOption && userIdOption) {
+    return { error: "Pilih salah satu saja: `user` **atau** `user_id` (jangan keduanya sekaligus)." };
+  }
+
+  if (userOption) {
+    return { user: userOption };
+  }
+
+  const normalizedId = ticketService.normalizeDiscordUserId(userIdOption);
+  if (!normalizedId) {
+    return { error: "Format `user_id` tidak valid. Masukkan User ID Discord berupa angka 17–20 digit." };
+  }
+
+  const fetched = await interaction.client.users.fetch(normalizedId).catch(() => null);
+  if (!fetched) {
+    return { error: `User dengan ID \`${normalizedId}\` tidak ditemukan di Discord.` };
+  }
+
+  return { user: fetched };
+}
 
 function canBackupChannel(channel, ticket) {
   if (!channel) return false;
@@ -33,12 +75,59 @@ const data = new SlashCommandBuilder()
   .addSubcommand((sub) =>
     sub
       .setName("create")
-      .setDescription("Buka tiket manual untuk seorang member (khusus staff)")
+      .setDescription("Buka tiket manual untuk seorang member atau User ID (khusus staff)")
       .addUserOption((opt) =>
         opt
           .setName("user")
-          .setDescription("Target member yang dibuatkan tiket")
-          .setRequired(true)
+          .setDescription("Target member yang sudah ada di server")
+          .setRequired(false)
+      )
+      .addStringOption((opt) =>
+        opt
+          .setName("user_id")
+          .setDescription("Target User ID Discord (bisa untuk yang belum join server)")
+          .setRequired(false)
+      )
+      .addStringOption((opt) =>
+        opt
+          .setName("buyer_name")
+          .setDescription("Nama buyer/klien untuk label tiket (tidak mengubah nama channel)")
+          .setMaxLength(80)
+          .setRequired(false)
+      )
+  )
+  .addSubcommand((sub) =>
+    sub
+      .setName("add")
+      .setDescription("Tambahkan member atau User ID yang boleh mengakses tiket/project ini")
+      .addUserOption((opt) =>
+        opt
+          .setName("user")
+          .setDescription("Member yang sudah ada di server")
+          .setRequired(false)
+      )
+      .addStringOption((opt) =>
+        opt
+          .setName("user_id")
+          .setDescription("User ID Discord (bisa untuk yang belum join server)")
+          .setRequired(false)
+      )
+  )
+  .addSubcommand((sub) =>
+    sub
+      .setName("remove")
+      .setDescription("Cabut akses member atau User ID dari tiket/project ini")
+      .addUserOption((opt) =>
+        opt
+          .setName("user")
+          .setDescription("Member yang sudah ada di server")
+          .setRequired(false)
+      )
+      .addStringOption((opt) =>
+        opt
+          .setName("user_id")
+          .setDescription("User ID Discord yang ingin dicabut aksesnya")
+          .setRequired(false)
       )
   )
   .addSubcommand((sub) =>
@@ -94,14 +183,145 @@ async function execute(interaction) {
       });
     }
 
-    const targetUser = interaction.options.getUser("user");
+    const buyerName = (interaction.options.getString("buyer_name") || "").trim();
+    const resolved = await resolveTargetUser(interaction);
+    if (resolved.error) {
+      return interaction.reply({
+        content: resolved.error,
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+
+    const targetUser = resolved.user;
+    ticketService.setPendingManualBuyerName(interaction.user.id, targetUser.id, buyerName);
+
+    const userInGuild = await ticketService.isMemberInGuild(interaction.guild, targetUser.id);
+    const buyerLine = buyerName ? `\nBuyer: \`${buyerName}\`` : "";
+    const statusLine = userInGuild
+      ? ""
+      : "\n⚠️ User ini **belum join server**. Tiket tetap bisa dibuat dan akses akan diberikan otomatis saat dia join.";
+
     const components = ticketService.buildManualTicketButtons(targetUser.id);
 
     return interaction.reply({
-      content: `Pilih kategori tiket yang ingin dibuatkan untuk <@${targetUser.id}>:`,
+      content: `Pilih kategori tiket yang ingin dibuatkan untuk <@${targetUser.id}> (\`${targetUser.tag}\`):${buyerLine}${statusLine}`,
       components,
       flags: MessageFlags.Ephemeral,
     });
+  }
+
+  // 2b. SUBCOMMAND: ADD (Tambah user yang boleh mengakses channel tiket/project ini)
+  if (sub === "add") {
+    if (!(await ticketService.canAccessTicketControls(interaction))) {
+      return interaction.reply({
+        content: "Anda membutuhkan permission `Manage Channels` atau role `Ticket Ping` untuk menambahkan akses tiket.",
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+
+    if (!canManageChannelAccess(interaction.channel)) {
+      return interaction.reply({
+        content: "Command `/ticket add` hanya bisa digunakan di dalam channel tiket, project, atau garansi.",
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+
+    const resolved = await resolveTargetUser(interaction);
+    if (resolved.error) {
+      return interaction.reply({
+        content: resolved.error,
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+
+    const targetUser = resolved.user;
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+    try {
+      const result = await ticketService.addTicketMemberAccess(
+        interaction.guild,
+        interaction.channel,
+        targetUser,
+        interaction.user
+      );
+
+      if (result.userInGuild) {
+        const addedEmbed = ticketService.buildMemberAddedEmbed({
+          targetUserId: targetUser.id,
+          isReadOnlyChannel: result.isReadOnlyChannel,
+        });
+        await interaction.channel
+          .send({
+            content: `<@${targetUser.id}>`,
+            embeds: [addedEmbed],
+            allowedMentions: { users: [targetUser.id], roles: [] },
+          })
+          .catch(() => {});
+
+        return interaction.editReply({
+          content: `Akses untuk <@${targetUser.id}> (\`${targetUser.tag}\`) berhasil ditambahkan ke <#${interaction.channel.id}>${result.isReadOnlyChannel ? " (read-only)" : ""}.`,
+        });
+      }
+
+      return interaction.editReply({
+        content: `<@${targetUser.id}> (\`${targetUser.tag}\`) **belum join server**. User ID sudah dicatat dan akses ke <#${interaction.channel.id}> akan diberikan otomatis saat dia bergabung.`,
+      });
+    } catch (err) {
+      console.error("Gagal menambahkan akses tiket:", err);
+      return interaction.editReply({
+        content: `Gagal menambahkan akses: ${err.message}`,
+      });
+    }
+  }
+
+  // 2c. SUBCOMMAND: REMOVE (Cabut akses user dari channel tiket/project ini)
+  if (sub === "remove") {
+    if (!(await ticketService.canAccessTicketControls(interaction))) {
+      return interaction.reply({
+        content: "Anda membutuhkan permission `Manage Channels` atau role `Ticket Ping` untuk mencabut akses tiket.",
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+
+    if (!canManageChannelAccess(interaction.channel)) {
+      return interaction.reply({
+        content: "Command `/ticket remove` hanya bisa digunakan di dalam channel tiket, project, atau garansi.",
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+
+    const resolved = await resolveTargetUser(interaction);
+    if (resolved.error) {
+      return interaction.reply({
+        content: resolved.error,
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+
+    const targetUser = resolved.user;
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+    try {
+      const result = await ticketService.removeTicketMemberAccess(
+        interaction.guild,
+        interaction.channel,
+        targetUser,
+        interaction.user
+      );
+
+      if (!result.ok) {
+        return interaction.editReply({ content: result.message });
+      }
+
+      return interaction.editReply({
+        content: `Akses <@${targetUser.id}> (\`${targetUser.tag}\`) telah dicabut dari <#${interaction.channel.id}>.`,
+      });
+    } catch (err) {
+      console.error("Gagal mencabut akses tiket:", err);
+      return interaction.editReply({
+        content: `Gagal mencabut akses: ${err.message}`,
+      });
+    }
   }
 
   // 3. SUBCOMMAND: STATUS (Cek timer idle 7d / grace 24h)

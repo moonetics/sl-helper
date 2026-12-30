@@ -1,4 +1,5 @@
 const { EmbedBuilder, Events } = require("discord.js");
+const ticketService = require("../services/ticketService");
 
 module.exports = {
   name: Events.GuildMemberAdd,
@@ -6,16 +7,32 @@ module.exports = {
   async execute(member) {
     const guild = member.guild;
 
-    // 1. Auto-assign role "Sorevi Community"
+    // 1. Auto-assign role "Sorevi Member" (fallback kompatibel "Sorevi Community")
     try {
-      const communityRole = guild.roles.cache.find(
-        (r) => r.name.includes("Sorevi Community") || r.name.includes("Community")
-      );
+      await guild.roles.fetch().catch(() => {});
+      const memberRoleKeywords = ["sorevi member", "sorevi community", "community"];
+      const communityRole = guild.roles.cache.find((r) => {
+        const lower = r.name.toLowerCase();
+        return memberRoleKeywords.some((kw) => lower.includes(kw));
+      });
       if (communityRole) {
-        await member.roles.add(communityRole);
+        if (!member.roles.cache.has(communityRole.id)) {
+          await member.roles.add(communityRole, "Auto-assign role member baru");
+        }
+      } else {
+        console.warn(
+          `[Welcome] Role member default (Sorevi Member / Sorevi Community) tidak ditemukan di server ${guild.name}.`
+        );
       }
     } catch (err) {
-      console.error(`Gagal auto-assign role community ke ${member.user.tag}:`, err.message);
+      console.error(`Gagal auto-assign role member ke ${member.user.tag}:`, err.message);
+    }
+
+    // 1b. Auto-grant akses tiket / project yang dibuat sebelum user join server
+    try {
+      await ticketService.grantPendingTicketsAccess(member);
+    } catch (err) {
+      console.error(`Gagal auto-grant akses tiket untuk ${member.user.tag}:`, err.message);
     }
 
     // 2. Kirim Welcome Embed ke channel welcome
