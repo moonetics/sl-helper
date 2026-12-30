@@ -13,6 +13,7 @@ const {
   TextInputStyle,
 } = require("discord.js");
 const ticketService = require("./ticketService");
+const ticketStore = require("./ticketStore");
 const projectService = require("./projectService");
 const { parseDuration, modifyDuration } = require("../utils/currencyUtils");
 
@@ -268,7 +269,7 @@ async function startWarranty(guild, {
       `Halo ${clientUser ? `<@${clientUser.id}>` : "Klien"}! Proyek **${projectName}** telah resmi diserahterimakan.\n\n` +
       `Sesuai komitmen layanan Sorevi Labs, channel ini kini dialihkan ke masa **Garansi & Full Support Resmi selama ${durationInfo.durationText}**.\n\n` +
       `⏳ **Batas Akhir Garansi:** <t:${expirySeconds}:F> (<t:${expirySeconds}:R>)\n` +
-      `💻 **Developer PIC:** ${picUser ? `<@${picUser.id}>` : "Tim Sorevi Labs"}\n\n` +
+      `💻 **PIC:** ${picUser ? `<@${picUser.id}>` : "Tim Sorevi Labs"}\n\n` +
       `**Cakupan Garansi & Full Support:**\n` +
       `• Penanganan perbaikan bug / error script tanpa biaya tambahan.\n` +
       `• Bantuan penyesuaian teknis & konsultasi pengoperasian sistem.\n` +
@@ -424,22 +425,36 @@ async function completeWarrantyAndArchiveToCompleted(channel, guild, { projectNa
     })),
   ];
 
-  if (clientId) {
-    completedOverwrites.push({
-      id: clientId,
-      allow: [
-        PermissionFlagsBits.ViewChannel,
-        PermissionFlagsBits.ReadMessageHistory,
-      ],
-      deny: [
-        PermissionFlagsBits.SendMessages,
-        PermissionFlagsBits.AddReactions,
-        PermissionFlagsBits.CreatePublicThreads,
-        PermissionFlagsBits.CreatePrivateThreads,
-        PermissionFlagsBits.SendMessagesInThreads,
-      ],
-    });
+  const storedTicket = ticketStore.getTicket(channel.id);
+  const readOnlyUserIds = Array.from(
+    new Set(
+      [
+        clientId,
+        ...(Array.isArray(storedTicket?.extraUserIds) ? storedTicket.extraUserIds : []),
+      ].filter(Boolean)
+    )
+  );
 
+  for (const memberId of readOnlyUserIds) {
+    if (await ticketService.isMemberInGuild(guild, memberId)) {
+      completedOverwrites.push({
+        id: memberId,
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.ReadMessageHistory,
+        ],
+        deny: [
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.AddReactions,
+          PermissionFlagsBits.CreatePublicThreads,
+          PermissionFlagsBits.CreatePrivateThreads,
+          PermissionFlagsBits.SendMessagesInThreads,
+        ],
+      });
+    }
+  }
+
+  if (clientId) {
     await projectService.assignVerifiedClientRole(guild, clientId);
   }
 

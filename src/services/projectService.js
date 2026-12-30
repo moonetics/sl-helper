@@ -326,7 +326,7 @@ async function createProjectChannel(guild, {
         inline: true,
       },
       {
-        name: "Developer PIC",
+        name: "PIC",
         value: picUser ? `<@${picUser.id}> (\`${picUser.tag}\`)` : `<@${creatorUser?.id}>`,
         inline: true,
       },
